@@ -34,3 +34,7 @@ usage_dashboard.html
 # Antigravity agent configuration
 GEMINI.md
 .agents/
+
+# Electron app dependencies & build output
+electron-app/node_modules/
+electron-app/dist/

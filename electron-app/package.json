@@ -1,0 +1,47 @@
+{
+  "name": "midnight-radish",
+  "productName": "午夜蘑菇",
+  "version": "2.0.0",
+  "description": "午夜蘑菇 - Antigravity 账号切换 & 额度监控",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "build": "electron-builder --win",
+    "build:dir": "electron-builder --win --dir"
+  },
+  "build": {
+    "appId": "com.l0veshe.midnight-radish",
+    "productName": "午夜蘑菇",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "accounts.js",
+      "prober.js",
+      "wincred.js",
+      "renderer/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "signAndEditExecutable": false
+    },
+    "portable": {
+      "artifactName": "midnight-radish-${version}-portable.exe"
+    }
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^26.18.0"
+  }
+}

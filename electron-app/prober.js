@@ -344,7 +344,12 @@ async function postGoogleApiWithRefresh(url, bodyObj, tokenState, proxyUrl) {
   );
 
   let res = await callOnce(tokenState.accessToken);
-  if ((res.statusCode === 401 || res.statusCode === 403) && tokenState.refreshToken && !tokenState.didRefresh) {
+  if (res.statusCode >= 200 && res.statusCode < 300) {
+    tokenState.accessTokenVerified = true;
+  }
+  const needRefresh = res.statusCode === 401
+    || (res.statusCode === 403 && !tokenState.accessTokenVerified);
+  if (needRefresh && tokenState.refreshToken && !tokenState.didRefresh) {
     const refreshed = await refreshAccessToken(tokenState.refreshToken, proxyUrl);
     if (refreshed && refreshed.accessToken) {
       tokenState.accessToken = refreshed.accessToken;
@@ -353,6 +358,9 @@ async function postGoogleApiWithRefresh(url, bodyObj, tokenState, proxyUrl) {
       tokenState.tokenType = refreshed.tokenType;
       tokenState.didRefresh = true;
       res = await callOnce(refreshed.accessToken);
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        tokenState.accessTokenVerified = true;
+      }
     }
   }
   if (res.statusCode < 200 || res.statusCode >= 300) {
@@ -637,12 +645,20 @@ function parseQuotaSummary(sumResp) {
   return extractPoolsFromGroups(groups);
 }
 
-function parseAvailableModels(modelsResp) {
+function parseAvailableModels(modelsResp, serverTimeOffsetMs = 0) {
   const models = (modelsResp && modelsResp.models) || {};
-  let mGemMin = null;
-  let mGemRst = null;
-  let mClaMin = null;
-  let mClaRst = null;
+  const mGem5h = { rem: null, reset: null };
+  const mGemWk = { rem: null, reset: null };
+  const mCla5h = { rem: null, reset: null };
+  const mClaWk = { rem: null, reset: null };
+  const nowMs = Date.now() + (Number.isFinite(serverTimeOffsetMs) ? serverTimeOffsetMs : 0);
+
+  const put = (bucket, rem, rst) => {
+    if (bucket.rem === null || rem < bucket.rem) {
+      bucket.rem = rem;
+      bucket.reset = rst;
+    }
+  };
 
   for (const [mId, mInfo] of Object.entries(models)) {
     if (!mInfo || mInfo.isInternal || !mInfo.quotaInfo) continue;
@@ -655,18 +671,34 @@ function parseAvailableModels(modelsResp) {
     const lower = mId.toLowerCase();
     if ((lower.includes('preview') || lower.includes('tab_')) && rem >= 0.999 && !rst) continue;
 
+    const rstMs = rst ? Date.parse(rst) : NaN;
+    // A reset more than 6 hours away belongs to the weekly window, not the 5-hour window.
+    const isWeekly = Number.isFinite(rstMs) && (rstMs - nowMs) > 6 * 3600 * 1000;
+
     if (lower.includes('claude') || lower.includes('gpt')) {
-      if (mClaMin === null || rem < mClaMin) { mClaMin = rem; mClaRst = rst; }
+      put(isWeekly ? mClaWk : mCla5h, rem, rst);
     } else if (
       lower.includes('gemini') || lower.includes('flash') || lower.includes('pro')
       || lower.includes('neon') || lower.includes('carbon') || lower.includes('argon')
       || lower.includes('hydrogen')
     ) {
-      if (mGemMin === null || rem < mGemMin) { mGemMin = rem; mGemRst = rst; }
+      put(isWeekly ? mGemWk : mGem5h, rem, rst);
     }
   }
 
-  return { mGemMin, mGemRst, mClaMin, mClaRst };
+  const gemAll = [mGem5h, mGemWk].filter((b) => b.rem !== null).sort((a, b) => a.rem - b.rem)[0] || { rem: null, reset: null };
+  const claAll = [mCla5h, mClaWk].filter((b) => b.rem !== null).sort((a, b) => a.rem - b.rem)[0] || { rem: null, reset: null };
+
+  return {
+    mGem5h,
+    mGemWk,
+    mCla5h,
+    mClaWk,
+    mGemMin: gemAll.rem,
+    mGemRst: gemAll.reset,
+    mClaMin: claAll.rem,
+    mClaRst: claAll.reset,
+  };
 }
 
 async function probeAccount(knownEmail, rawToken, proxyUrl = null) {
@@ -767,6 +799,7 @@ async function probeAccount(knownEmail, rawToken, proxyUrl = null) {
           url,
           statusCode: e && e.statusCode ? e.statusCode : null,
           message: e ? e.message : 'retrieveUserQuotaSummary failed',
+          body: e && e.body ? String(e.body).slice(0, 500) : null,
         });
       }
     }
@@ -776,15 +809,21 @@ async function probeAccount(knownEmail, rawToken, proxyUrl = null) {
 
     // Last-resort fallback only if all retrieveUserQuotaSummary endpoints returned nothing
     if (!gotSummary || (g5.rem === null && gw.rem === null && c5.rem === null && cw.rem === null)) {
-      const { data: modelsResp } = await postGoogleApiWithRefresh(
+      const { data: modelsResp, headers: modelsHeaders } = await postGoogleApiWithRefresh(
         ANTIGRAVITY_MODELS_URL,
         payload,
         tokenState,
         proxyUrl
       );
-      const { mGemMin, mGemRst, mClaMin, mClaRst } = parseAvailableModels(modelsResp);
-      if (g5.rem === null && mGemMin !== null) { g5.rem = mGemMin; g5.reset = mGemRst; }
-      if (c5.rem === null && mClaMin !== null) { c5.rem = mClaMin; c5.reset = mClaRst; }
+      if (serverTimeOffsetMs === 0) {
+        const offset = resolveServerTimeOffsetMs(modelsHeaders);
+        if (offset !== null) serverTimeOffsetMs = offset;
+      }
+      const { mGem5h, mGemWk, mCla5h, mClaWk } = parseAvailableModels(modelsResp, serverTimeOffsetMs);
+      if (g5.rem === null && mGem5h.rem !== null) { g5.rem = mGem5h.rem; g5.reset = mGem5h.reset; }
+      if (gw.rem === null && mGemWk.rem !== null) { gw.rem = mGemWk.rem; gw.reset = mGemWk.reset; }
+      if (c5.rem === null && mCla5h.rem !== null) { c5.rem = mCla5h.rem; c5.reset = mCla5h.reset; }
+      if (cw.rem === null && mClaWk.rem !== null) { cw.rem = mClaWk.rem; cw.reset = mClaWk.reset; }
     }
 
     appendProbeDebugLog({
